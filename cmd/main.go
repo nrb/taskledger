@@ -210,13 +210,17 @@ func formatJiraTicketHTML(ticketReference string, jiraInfo map[string]JiraTicket
 
 var (
 	// Used for flags.
-	filePath  string
-	startDate string
-	endDate   string
-	copyHTML  bool   // Flag for attempting to copy HTML to clipboard
-	htmlFile  string // Flag for saving HTML to file
-	showHTML  bool   // Flag for displaying HTML content
-	openHTML  bool   // Flag for automatically opening HTML file in browser
+	filePath       string
+	startDate      string
+	endDate        string
+	copyHTML       bool   // Flag for attempting to copy HTML to clipboard
+	htmlFile       string // Flag for saving HTML to file
+	showHTML       bool   // Flag for displaying HTML content
+	openHTML       bool   // Flag for automatically opening HTML file in browser
+	copyMarkdown   bool   // Flag for attempting to copy Markdown to clipboard
+	markdownFile   string // Flag for saving Markdown to file
+	showMarkdown   bool   // Flag for displaying Markdown content
+	openMarkdown   bool   // Flag for automatically opening Markdown file in $EDITOR
 
 	// rootCmd represents the base command when called without any subcommands
 	rootCmd = &cobra.Command{
@@ -273,6 +277,10 @@ func init() {
 	reportCmd.Flags().StringVar(&htmlFile, "html-file", "", "Save the report as HTML to the specified file.")
 	reportCmd.Flags().BoolVar(&showHTML, "show-html", false, "Display the HTML content in the terminal.")
 	reportCmd.Flags().BoolVar(&openHTML, "open-html", false, "Automatically open the HTML file in the default browser after saving.")
+	reportCmd.Flags().BoolVar(&copyMarkdown, "copy-markdown", false, "Attempt to copy the report as Markdown to clipboard.")
+	reportCmd.Flags().StringVar(&markdownFile, "markdown-file", "", "Save the report as Markdown to the specified file.")
+	reportCmd.Flags().BoolVar(&showMarkdown, "show-markdown", false, "Display the Markdown content in the terminal.")
+	reportCmd.Flags().BoolVar(&openMarkdown, "open-markdown", false, "Automatically open the Markdown file in $EDITOR after saving.")
 
 	// Add subcommands to the root command
 	rootCmd.AddCommand(hoursCmd)
@@ -452,6 +460,52 @@ func runReportCommand(cmd *cobra.Command, args []string) {
 				fmt.Fprintf(out, "💡 Try using --html-file to save to a file instead, or --show-html to display the HTML\n")
 			} else {
 				fmt.Fprintln(out, "\n✅ HTML report copied to clipboard!")
+			}
+		}
+	}
+
+	// Handle Markdown output options
+	if copyMarkdown || markdownFile != "" || showMarkdown || openMarkdown {
+		markdownContent := generateMarkdownReport(dates, completedTasks, nextUpTasks, blockedTasks)
+
+		// Save to file if requested
+		if markdownFile != "" {
+			err := os.WriteFile(markdownFile, []byte(markdownContent), 0644)
+			if err != nil {
+				slog.Error("failed to save Markdown to file", "error", err, "file", markdownFile)
+			} else {
+				fmt.Fprintf(out, "\n✅ Markdown report saved to: %s\n", markdownFile)
+
+				// Open Markdown file in $EDITOR if requested
+				if openMarkdown {
+					err := openMarkdownInEditor(markdownFile)
+					if err != nil {
+						fmt.Fprintf(out, "⚠️  Failed to open Markdown file in editor: %v\n", err)
+					} else {
+						fmt.Fprintf(out, "📝 Opened Markdown report in $EDITOR\n")
+					}
+				}
+			}
+		} else if openMarkdown {
+			// If openMarkdown is requested but no file is specified, show a helpful message
+			fmt.Fprintf(out, "\n💡 To use --open-markdown, you must also specify --markdown-file\n")
+		}
+
+		// Show Markdown in console if requested
+		if showMarkdown {
+			fmt.Fprintln(out, "\n=== MARKDOWN OUTPUT ===")
+			fmt.Fprintln(out, markdownContent)
+			fmt.Fprintln(out, "=== END MARKDOWN OUTPUT ===")
+		}
+
+		// Try to copy to clipboard if requested
+		if copyMarkdown {
+			err := copyToClipboard(markdownContent)
+			if err != nil {
+				fmt.Fprintf(out, "\n⚠️  Failed to copy to clipboard: %v\n", err)
+				fmt.Fprintf(out, "💡 Try using --markdown-file to save to a file instead, or --show-markdown to display the Markdown\n")
+			} else {
+				fmt.Fprintln(out, "\n✅ Markdown report copied to clipboard!")
 			}
 		}
 	}
@@ -641,6 +695,64 @@ func openHTMLInBrowser(filePath string) error {
 	}
 
 	return cmd.Start()
+}
+
+// openMarkdownInEditor opens the specified Markdown file in the user's $EDITOR
+func openMarkdownInEditor(filePath string) error {
+	editor := os.Getenv("EDITOR")
+	if editor == "" {
+		return fmt.Errorf("$EDITOR environment variable is not set")
+	}
+
+	cmd := exec.Command(editor, filePath)
+	return cmd.Start()
+}
+
+// copyToClipboard attempts to copy plain text to clipboard using system commands
+func copyToClipboard(content string) error {
+	switch runtime.GOOS {
+	case "linux":
+		return copyToClipboardLinux(content)
+	case "darwin":
+		return copyToClipboardMacOS(content)
+	case "windows":
+		return copyToClipboardWindows(content)
+	default:
+		return fmt.Errorf("unsupported platform: %s", runtime.GOOS)
+	}
+}
+
+func copyToClipboardLinux(content string) error {
+	// Try different clipboard tools in order of preference
+	tools := [][]string{
+		{"wl-copy"},                          // Wayland
+		{"xclip", "-selection", "clipboard"}, // X11
+		{"xsel", "--clipboard", "--input"},   // X11 alternative
+	}
+
+	for _, tool := range tools {
+		if isCommandAvailable(tool[0]) {
+			cmd := exec.Command(tool[0], tool[1:]...)
+			cmd.Stdin = strings.NewReader(content)
+			if err := cmd.Run(); err == nil {
+				return nil
+			}
+		}
+	}
+
+	return fmt.Errorf("no suitable clipboard tool found (tried: wl-copy, xclip, xsel)")
+}
+
+func copyToClipboardMacOS(content string) error {
+	cmd := exec.Command("pbcopy")
+	cmd.Stdin = strings.NewReader(content)
+	return cmd.Run()
+}
+
+func copyToClipboardWindows(content string) error {
+	cmd := exec.Command("clip")
+	cmd.Stdin = strings.NewReader(content)
+	return cmd.Run()
 }
 
 // generateHTMLReport creates an HTML version of the report
@@ -852,6 +964,216 @@ func generateHTMLReport(dates []string, completedTasks map[string][]TaskWithDate
 
 	htmlBuilder.WriteString(`</body></html>`)
 	return htmlBuilder.String()
+}
+
+// generateMarkdownReport creates a Markdown version of the report
+func generateMarkdownReport(dates []string, completedTasks map[string][]TaskWithDate, nextUpTasks map[string][]TaskWithDate, blockedTasks []Task) string {
+	// Process JIRA tickets and fetch summaries
+	allTickets := make(map[string][]TaskWithDate)
+
+	// Combine all ticket references
+	for ticket, tasks := range completedTasks {
+		allTickets[ticket] = tasks
+	}
+	for ticket, tasks := range nextUpTasks {
+		allTickets[ticket] = tasks
+	}
+	for _, task := range blockedTasks {
+		if task.JiraTicket != "" {
+			allTickets[task.JiraTicket] = []TaskWithDate{{Task: task}}
+		}
+	}
+
+	jiraInfo := processJiraTickets(allTickets)
+
+	var mdBuilder strings.Builder
+
+	// Title
+	mdBuilder.WriteString(fmt.Sprintf("# Work Report (%s to %s)\n\n", dates[0], dates[len(dates)-1]))
+	mdBuilder.WriteString("*Autogenerated by TaskLedger*\n\n")
+
+	// Completed Tasks Section
+	if len(completedTasks) > 0 {
+		mdBuilder.WriteString("## 🦀 Things I've been working on\n\n")
+
+		var tickets []string
+		for t := range completedTasks {
+			tickets = append(tickets, t)
+		}
+		sort.Strings(tickets)
+
+		for _, ticket := range tickets {
+			taskList := completedTasks[ticket]
+			sort.Slice(taskList, func(i, j int) bool {
+				return taskList[i].Date < taskList[j].Date
+			})
+
+			if ticket != "" {
+				// Format JIRA ticket as markdown link
+				mdBuilder.WriteString(fmt.Sprintf("- **%s**\n", formatJiraTicketMarkdown(ticket, jiraInfo)))
+
+				var descriptions []string
+				prLinks := make(map[string]bool)
+
+				for _, taskWithDate := range taskList {
+					descriptions = append(descriptions, taskWithDate.GetDescriptions()...)
+					if taskWithDate.GithubPR != "" {
+						prLinks[taskWithDate.GithubPR] = true
+					}
+				}
+
+				for _, desc := range descriptions {
+					mdBuilder.WriteString(fmt.Sprintf("  - %s\n", desc))
+				}
+
+				if len(prLinks) > 0 {
+					var links []string
+					for link := range prLinks {
+						links = append(links, link)
+					}
+					sort.Strings(links)
+
+					mdBuilder.WriteString("  - PR(s): ")
+					for i, link := range links {
+						if i > 0 {
+							mdBuilder.WriteString("; ")
+						}
+						mdBuilder.WriteString(link)
+					}
+					mdBuilder.WriteString("\n")
+				}
+			} else {
+				// Tasks without JIRA tickets
+				for _, taskWithDate := range taskList {
+					for _, desc := range taskWithDate.GetDescriptions() {
+						mdBuilder.WriteString(fmt.Sprintf("- %s\n", desc))
+					}
+					if taskWithDate.GithubPR != "" {
+						mdBuilder.WriteString(fmt.Sprintf("  - PR: %s\n", taskWithDate.GithubPR))
+					}
+				}
+			}
+		}
+		mdBuilder.WriteString("\n")
+	}
+
+	// Next Up Tasks Section
+	if len(nextUpTasks) > 0 {
+		mdBuilder.WriteString("## ⭐ Things I plan on working on next\n\n")
+
+		var tickets []string
+		for ticket := range nextUpTasks {
+			tickets = append(tickets, ticket)
+		}
+		sort.Strings(tickets)
+
+		for _, ticket := range tickets {
+			taskList := nextUpTasks[ticket]
+			sort.Slice(taskList, func(i, j int) bool {
+				return taskList[i].Date < taskList[j].Date
+			})
+
+			if ticket != "" {
+				mdBuilder.WriteString(fmt.Sprintf("- **%s**\n", formatJiraTicketMarkdown(ticket, jiraInfo)))
+
+				// Get most recent description from last task
+				var mostRecentDesc string
+				if len(taskList) > 0 {
+					lastTask := taskList[len(taskList)-1]
+					if lastTask.UpnextDescription != "" {
+						mostRecentDesc = lastTask.UpnextDescription
+					} else {
+						allDescs := lastTask.GetDescriptions()
+						if len(allDescs) > 0 {
+							mostRecentDesc = allDescs[len(allDescs)-1]
+						}
+					}
+				}
+
+				// Collect all PR links from all tasks
+				prLinks := make(map[string]bool)
+				for _, taskWithDate := range taskList {
+					if taskWithDate.GithubPR != "" {
+						prLinks[taskWithDate.GithubPR] = true
+					}
+				}
+
+				if mostRecentDesc != "" {
+					mdBuilder.WriteString(fmt.Sprintf("  - %s\n", mostRecentDesc))
+				}
+
+				if len(prLinks) > 0 {
+					var links []string
+					for link := range prLinks {
+						links = append(links, link)
+					}
+					sort.Strings(links)
+
+					mdBuilder.WriteString("  - PR(s): ")
+					for i, link := range links {
+						if i > 0 {
+							mdBuilder.WriteString("; ")
+						}
+						mdBuilder.WriteString(link)
+					}
+					mdBuilder.WriteString("\n")
+				}
+			} else {
+				if len(taskList) > 0 {
+					taskWithDate := taskList[len(taskList)-1]
+					var desc string
+					if taskWithDate.UpnextDescription != "" {
+						desc = taskWithDate.UpnextDescription
+					} else {
+						allDescs := taskWithDate.GetDescriptions()
+						if len(allDescs) > 0 {
+							desc = allDescs[len(allDescs)-1]
+						}
+					}
+
+					mdBuilder.WriteString(fmt.Sprintf("- %s\n", desc))
+					if taskWithDate.GithubPR != "" {
+						mdBuilder.WriteString(fmt.Sprintf("  - PR: %s\n", taskWithDate.GithubPR))
+					}
+				}
+			}
+		}
+		mdBuilder.WriteString("\n")
+	}
+
+	// Blocked Tasks Section
+	if len(blockedTasks) > 0 {
+		mdBuilder.WriteString("## 🚫 Things that are blocking me\n\n")
+
+		for _, task := range blockedTasks {
+			mdBuilder.WriteString(fmt.Sprintf("- **%s**\n", formatJiraTicketMarkdown(task.JiraTicket, jiraInfo)))
+			mdBuilder.WriteString(fmt.Sprintf("  - Blocker: %s\n", task.Blocker))
+		}
+		mdBuilder.WriteString("\n")
+	}
+
+	return mdBuilder.String()
+}
+
+// formatJiraTicketMarkdown formats a JIRA ticket reference as Markdown with optional summary
+func formatJiraTicketMarkdown(ticketReference string, jiraInfo map[string]JiraTicketInfo) string {
+	ticketID := extractJiraTicketID(ticketReference)
+	if ticketID == "" {
+		return ticketReference
+	}
+
+	info, exists := jiraInfo[ticketID]
+	if !exists {
+		url := fmt.Sprintf("https://issues.redhat.com/browse/%s", ticketID)
+		return fmt.Sprintf("[%s](%s)", ticketID, url)
+	}
+
+	linkText := info.Key
+	if info.Summary != "" {
+		linkText = fmt.Sprintf("%s: %s", info.Key, info.Summary)
+	}
+
+	return fmt.Sprintf("[%s](%s)", linkText, info.URL)
 }
 
 // --- Helper Functions ---
